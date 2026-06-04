@@ -10,6 +10,7 @@ On update, the main user sensor:
 - optionally fetches recent transactions for each SEPA account
 - updates dynamically created child account sensors
 - exposes the total balance and aggregated transaction sums
+- updates monitoring sensors per user
 
 The child account sensors do not poll the bank themselves.
 They are updated only by the main user sensor.
@@ -109,6 +110,10 @@ PLATFORM_SCHEMA = SENSOR_PLATFORM_SCHEMA.extend(
 # ──────────────────────────────────────────────────────────────
 # Helpers
 # ──────────────────────────────────────────────────────────────
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
 
 def _normalize_identifier(value: Any) -> str:
     return str(value or "").replace(" ", "").strip().upper()
@@ -303,6 +308,17 @@ def _summarize_transactions(transactions: list[dict[str, Any]]) -> dict[str, Any
 
 
 @dataclass
+class SyncState:
+    user_name: str
+    last_successful_sync: str | None = None
+    last_sync_started: str | None = None
+    last_sync_finished: str | None = None
+    last_sync_status: str = "not_updated"
+    waiting_for_pushtan: bool = False
+    last_error: str | None = None
+
+
+@dataclass
 class AccountBalanceSnapshot:
     account_key: str
     user_name: str
@@ -359,7 +375,10 @@ def setup_platform(
             add_entities=add_entities,
         )
 
+        client.set_status_callback(manager.update_sync_state)
+
         entities.append(manager.main_sensor)
+        entities.extend(manager.monitoring_sensors)
 
         _LOGGER.warning(
             "Configured FinTS user sensor for user '%s'. "
@@ -370,7 +389,7 @@ def setup_platform(
         )
 
     _LOGGER.warning(
-        "Adding %s fints_own main user sensor entities. Initial update is disabled.",
+        "Adding %s fints_own main/monitoring sensor entities. Initial update is disabled.",
         len(entities),
     )
 
@@ -391,6 +410,7 @@ class FinTsClient:
         self._credentials = credentials
         self.user_name = user_name
         self.transaction_days = transaction_days
+        self._status_callback: Callable[..., None] | None = None
 
         state_key_raw = "|".join(
             [
@@ -402,6 +422,31 @@ class FinTsClient:
         )
         state_key = hashlib.sha256(state_key_raw.encode("utf-8")).hexdigest()[:16]
         self._state_file = CLIENT_STATE_DIR / f"client_state_{state_key}.bin"
+
+    def set_status_callback(self, callback: Callable[..., None]) -> None:
+        self._status_callback = callback
+
+    def _publish_status(
+        self,
+        status: str | None = None,
+        waiting_for_pushtan: bool | None = None,
+        last_error: str | None = None,
+    ) -> None:
+        if self._status_callback is None:
+            return
+
+        try:
+            self._status_callback(
+                status=status,
+                waiting_for_pushtan=waiting_for_pushtan,
+                last_error=last_error,
+            )
+        except Exception as e:
+            _LOGGER.error(
+                "Failed to publish FinTS sync status for user '%s': %s",
+                self.user_name,
+                e,
+            )
 
     def _load_client_state(self) -> bytes | None:
         try:
@@ -509,17 +554,44 @@ class FinTsClient:
             wait_seconds,
         )
 
-        if not decoupled:
-            raise RuntimeError(
-                f"FinTS operation '{operation}' for user '{self.user_name}' requires a TAN, "
-                "but this TAN method is not decoupled/pushTAN. "
-                "Interactive TAN entry is not possible inside this Home Assistant sensor."
-            )
+        self._publish_status(
+            status="waiting_for_pushtan",
+            waiting_for_pushtan=True,
+            last_error=None,
+        )
 
-        time.sleep(wait_seconds)
+        if not decoupled:
+            error_message = (
+                f"FinTS operation '{operation}' for user '{self.user_name}' requires a TAN, "
+                "but this TAN method is not decoupled/pushTAN."
+            )
+            self._publish_status(
+                status="error",
+                waiting_for_pushtan=False,
+                last_error=error_message,
+            )
+            raise RuntimeError(error_message)
 
         try:
+            time.sleep(wait_seconds)
+
             confirmed_result = bank.send_tan(result, "")
+
+            _LOGGER.warning(
+                "FinTS pushTAN confirmation returned for user '%s', operation %s: %s",
+                self.user_name,
+                operation,
+                type(confirmed_result).__name__,
+            )
+
+            self._publish_status(
+                status="running",
+                waiting_for_pushtan=False,
+                last_error=None,
+            )
+
+            return confirmed_result
+
         except FinTSClientError as e:
             _LOGGER.error(
                 "FinTS pushTAN confirmation failed for user '%s', operation %s after waiting %s seconds: %s",
@@ -528,16 +600,20 @@ class FinTsClient:
                 wait_seconds,
                 e,
             )
+            self._publish_status(
+                status="error",
+                waiting_for_pushtan=False,
+                last_error=str(e),
+            )
             raise
 
-        _LOGGER.warning(
-            "FinTS pushTAN confirmation returned for user '%s', operation %s: %s",
-            self.user_name,
-            operation,
-            type(confirmed_result).__name__,
-        )
-
-        return confirmed_result
+        except Exception as e:
+            self._publish_status(
+                status="error",
+                waiting_for_pushtan=False,
+                last_error=str(e),
+            )
+            raise
 
     def _run_with_tan(
         self,
@@ -569,6 +645,9 @@ class FinTsClient:
                 return result
 
         finally:
+            self._publish_status(
+                waiting_for_pushtan=False,
+            )
             self._save_client_state(bank)
 
     def _fetch_transactions_for_account(
@@ -770,12 +849,68 @@ class FinTsUserSensorManager:
         self.client = client
         self._add_entities = add_entities
         self._account_sensors: dict[str, FinTsAccountBalanceSensor] = {}
+        self.sync_state = SyncState(user_name=user_name)
 
         self.main_sensor = FinTsUserTotalBalanceSensor(
             manager=self,
             user_name=user_name,
             client=client,
         )
+
+        self.last_successful_sync_sensor = FinTsLastSuccessfulSyncSensor(
+            manager=self,
+            user_name=user_name,
+        )
+        self.last_sync_status_sensor = FinTsLastSyncStatusSensor(
+            manager=self,
+            user_name=user_name,
+        )
+        self.waiting_for_pushtan_sensor = FinTsWaitingForPushTanSensor(
+            manager=self,
+            user_name=user_name,
+        )
+
+        self.monitoring_sensors: list[SensorEntity] = [
+            self.last_successful_sync_sensor,
+            self.last_sync_status_sensor,
+            self.waiting_for_pushtan_sensor,
+        ]
+
+    def update_sync_state(
+        self,
+        status: str | None = None,
+        waiting_for_pushtan: bool | None = None,
+        last_error: str | None = None,
+        mark_started: bool = False,
+        mark_finished: bool = False,
+        mark_success: bool = False,
+    ) -> None:
+        if mark_started:
+            self.sync_state.last_sync_started = _now_iso()
+
+        if mark_finished:
+            self.sync_state.last_sync_finished = _now_iso()
+
+        if mark_success:
+            self.sync_state.last_successful_sync = _now_iso()
+
+        if status is not None:
+            self.sync_state.last_sync_status = status
+
+        if waiting_for_pushtan is not None:
+            self.sync_state.waiting_for_pushtan = waiting_for_pushtan
+
+        if last_error is not None:
+            self.sync_state.last_error = last_error
+        elif status in ("running", "waiting_for_pushtan", "success"):
+            self.sync_state.last_error = None
+
+        self.schedule_monitoring_update()
+
+    def schedule_monitoring_update(self) -> None:
+        for sensor in self.monitoring_sensors:
+            if sensor.hass is not None:
+                sensor.schedule_update_ha_state(force_refresh=False)
 
     def update_from_snapshots(self, snapshots: list[AccountBalanceSnapshot]) -> None:
         new_entities: list[SensorEntity] = []
@@ -810,6 +945,106 @@ class FinTsUserSensorManager:
 
 
 # ──────────────────────────────────────────────────────────────
+# Monitoring sensors
+# ──────────────────────────────────────────────────────────────
+
+class FinTsLastSuccessfulSyncSensor(SensorEntity):
+    def __init__(self, manager: FinTsUserSensorManager, user_name: str) -> None:
+        self._manager = manager
+        self._user_name = user_name
+        self._attr_name = f"FinTS {user_name} Letzter erfolgreicher Sync"
+        self._attr_icon = "mdi:clock-check-outline"
+
+    @property
+    def unique_id(self) -> str:
+        return f"fints_own_last_successful_sync_{_slugify(self._user_name)}"
+
+    @property
+    def should_poll(self) -> bool:
+        return False
+
+    @property
+    def native_value(self) -> str | None:
+        return self._manager.sync_state.last_successful_sync
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {
+            ATTR_USER: self._user_name,
+            ATTR_ACCOUNT_TYPE: "monitoring",
+            "last_sync_started": self._manager.sync_state.last_sync_started,
+            "last_sync_finished": self._manager.sync_state.last_sync_finished,
+            "last_sync_status": self._manager.sync_state.last_sync_status,
+            "waiting_for_pushtan": self._manager.sync_state.waiting_for_pushtan,
+            "last_error": self._manager.sync_state.last_error,
+        }
+
+
+class FinTsLastSyncStatusSensor(SensorEntity):
+    def __init__(self, manager: FinTsUserSensorManager, user_name: str) -> None:
+        self._manager = manager
+        self._user_name = user_name
+        self._attr_name = f"FinTS {user_name} Status letzter Sync"
+        self._attr_icon = "mdi:list-status"
+
+    @property
+    def unique_id(self) -> str:
+        return f"fints_own_last_sync_status_{_slugify(self._user_name)}"
+
+    @property
+    def should_poll(self) -> bool:
+        return False
+
+    @property
+    def native_value(self) -> str:
+        return self._manager.sync_state.last_sync_status
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {
+            ATTR_USER: self._user_name,
+            ATTR_ACCOUNT_TYPE: "monitoring",
+            "last_successful_sync": self._manager.sync_state.last_successful_sync,
+            "last_sync_started": self._manager.sync_state.last_sync_started,
+            "last_sync_finished": self._manager.sync_state.last_sync_finished,
+            "waiting_for_pushtan": self._manager.sync_state.waiting_for_pushtan,
+            "last_error": self._manager.sync_state.last_error,
+        }
+
+
+class FinTsWaitingForPushTanSensor(SensorEntity):
+    def __init__(self, manager: FinTsUserSensorManager, user_name: str) -> None:
+        self._manager = manager
+        self._user_name = user_name
+        self._attr_name = f"FinTS {user_name} Warte auf PushTAN"
+        self._attr_icon = "mdi:cellphone-key"
+
+    @property
+    def unique_id(self) -> str:
+        return f"fints_own_waiting_for_pushtan_{_slugify(self._user_name)}"
+
+    @property
+    def should_poll(self) -> bool:
+        return False
+
+    @property
+    def native_value(self) -> bool:
+        return self._manager.sync_state.waiting_for_pushtan
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {
+            ATTR_USER: self._user_name,
+            ATTR_ACCOUNT_TYPE: "monitoring",
+            "last_successful_sync": self._manager.sync_state.last_successful_sync,
+            "last_sync_started": self._manager.sync_state.last_sync_started,
+            "last_sync_finished": self._manager.sync_state.last_sync_finished,
+            "last_sync_status": self._manager.sync_state.last_sync_status,
+            "last_error": self._manager.sync_state.last_error,
+        }
+
+
+# ──────────────────────────────────────────────────────────────
 # Main user total sensor
 # ──────────────────────────────────────────────────────────────
 
@@ -841,6 +1076,10 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
             "income_total": 0.0,
             "expense_total": 0.0,
             "net_total": 0.0,
+            "last_successful_sync": None,
+            "last_sync_started": None,
+            "last_sync_finished": None,
+            "waiting_for_pushtan": False,
             ATTR_ACCOUNTS: [],
             ATTR_LAST_UPDATE_STATUS: "not_updated",
         }
@@ -850,6 +1089,13 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
         return f"fints_own_user_total_{_slugify(self._user_name)}"
 
     def update(self) -> None:
+        self._manager.update_sync_state(
+            status="running",
+            waiting_for_pushtan=False,
+            last_error=None,
+            mark_started=True,
+        )
+
         try:
             _LOGGER.warning(
                 "Updating FinTS user total sensor for user '%s'.",
@@ -876,9 +1122,20 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
                         "income_total": 0.0,
                         "expense_total": 0.0,
                         "net_total": 0.0,
+                        "last_successful_sync": self._manager.sync_state.last_successful_sync,
+                        "last_sync_started": self._manager.sync_state.last_sync_started,
+                        "last_sync_finished": self._manager.sync_state.last_sync_finished,
+                        "waiting_for_pushtan": self._manager.sync_state.waiting_for_pushtan,
                         ATTR_ACCOUNTS: [],
                         ATTR_LAST_UPDATE_STATUS: "no_accounts",
                     }
+                )
+
+                self._manager.update_sync_state(
+                    status="success",
+                    waiting_for_pushtan=False,
+                    mark_success=True,
+                    mark_finished=True,
                 )
                 return
 
@@ -945,6 +1202,13 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
                     }
                 )
 
+            self._manager.update_sync_state(
+                status="success",
+                waiting_for_pushtan=False,
+                mark_success=True,
+                mark_finished=True,
+            )
+
             self._attr_extra_state_attributes.update(
                 {
                     ATTR_ACCOUNT_COUNT: len(snapshots),
@@ -956,6 +1220,10 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
                     "income_total": round(total_income, 2),
                     "expense_total": round(total_expenses, 2),
                     "net_total": round(total_net, 2),
+                    "last_successful_sync": self._manager.sync_state.last_successful_sync,
+                    "last_sync_started": self._manager.sync_state.last_sync_started,
+                    "last_sync_finished": self._manager.sync_state.last_sync_finished,
+                    "waiting_for_pushtan": self._manager.sync_state.waiting_for_pushtan,
                     ATTR_ACCOUNTS: accounts_attr,
                     ATTR_LAST_UPDATE_STATUS: status,
                 }
@@ -981,8 +1249,20 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
             )
 
             self._attr_native_value = None
+
+            self._manager.update_sync_state(
+                status="error",
+                waiting_for_pushtan=False,
+                last_error=str(e),
+                mark_finished=True,
+            )
+
             self._attr_extra_state_attributes.update(
                 {
+                    "last_successful_sync": self._manager.sync_state.last_successful_sync,
+                    "last_sync_started": self._manager.sync_state.last_sync_started,
+                    "last_sync_finished": self._manager.sync_state.last_sync_finished,
+                    "waiting_for_pushtan": self._manager.sync_state.waiting_for_pushtan,
                     ATTR_LAST_UPDATE_STATUS: f"error: {e}",
                 }
             )
