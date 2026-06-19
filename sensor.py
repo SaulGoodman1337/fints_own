@@ -1,4 +1,4 @@
-"""FinTS multi-user SEPA balance and optional transaction sensors for Home Assistant.
+"""FinTS multi-user SEPA balance and configurable transaction sensors for Home Assistant.
 
 Creates one main sensor per configured FinTS user.
 
@@ -7,10 +7,11 @@ On update, the main user sensor:
 - opens one FinTS dialog
 - discovers all available SEPA accounts via get_sepa_accounts()
 - fetches the balance for each SEPA account
-- optionally fetches recent transactions for each SEPA account
+- optionally fetches transactions per SEPA account
 - updates dynamically created child account sensors
-- exposes the total balance and aggregated transaction sums
+- exposes the total balance and aggregated transaction data
 - updates monitoring sensors per user
+- enforces a Home Assistant update timeout around the whole FinTS sync
 
 The child account sensors do not poll the bank themselves.
 They are updated only by the main user sensor.
@@ -18,13 +19,23 @@ They are updated only by the main user sensor.
 Credit cards / UPD / get_information() are intentionally not used.
 
 transaction_days:
+- user-level default: users[].transaction_days
+- account-level override: users[].accounts[].transaction_days
 - 0 = do not fetch transactions
-- 1..90 = fetch transactions for the last N days
+- 1..90 = fetch transactions without expected additional TAN for this bank setup
+- >90 = allowed, but may trigger additional pushTAN depending on bank policy
+
+sync_timeout_seconds:
+- max runtime for one full user sync from the Home Assistant sensor perspective
+- if exceeded, the sensor update returns with an error
+- a stuck underlying worker thread may continue until the bank/network call returns
+- the next manual/automatic sync is allowed to start again
 """
 
 from __future__ import annotations
 
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 import hashlib
@@ -53,16 +64,15 @@ _LOGGER = logging.getLogger(__name__)
 SCAN_INTERVAL = timedelta(hours=1)
 ICON = "mdi:bank"
 
-# ──────────────────────────────────────────────────────────────
-# Configuration constants
-# ──────────────────────────────────────────────────────────────
-
 BankCredentials = namedtuple("BankCredentials", "blz login pin url product_id")
 
 CONF_USERS = "users"
 CONF_BIN = "bank_identification_number"
 CONF_PRODUCT_ID = "product_id"
 CONF_TRANSACTION_DAYS = "transaction_days"
+CONF_ACCOUNTS = "accounts"
+CONF_ACCOUNT = "account"
+CONF_SYNC_TIMEOUT_SECONDS = "sync_timeout_seconds"
 
 ATTR_USER = "user"
 ATTR_ACCOUNT = "account"
@@ -73,17 +83,31 @@ ATTR_ACCOUNT_COUNT = "account_count"
 ATTR_ACCOUNTS = "accounts"
 ATTR_LAST_UPDATE_STATUS = "last_update_status"
 
-DEFAULT_TRANSACTION_DAYS = 90
-MAX_TRANSACTION_DAYS_WITHOUT_EXTRA_TAN = 90
+DEFAULT_TRANSACTION_DAYS = 0
+TRANSACTION_DAYS_EXTRA_TAN_THRESHOLD = 90
+MAX_TRANSACTION_DAYS = 365
 
-# Feste interne Wartezeit für App-Freigabe.
-# Nicht in configuration.yaml eintragen.
+DEFAULT_SYNC_TIMEOUT_SECONDS = 240
+MIN_SYNC_TIMEOUT_SECONDS = 30
+MAX_SYNC_TIMEOUT_SECONDS = 1800
+
 PUSHTAN_WAIT_SECONDS = 35
-
-# Persistierter python-fints Client-State.
-# Enthält u. a. system_id/BPD/UPD. Die PIN wird von python-fints nicht
-# im deconstruct()-Datablob gespeichert.
 CLIENT_STATE_DIR = Path("/config/.fints_own")
+
+
+class FinTsSyncTimeoutError(TimeoutError):
+    """Raised when a FinTS sync exceeds the configured timeout."""
+
+
+SCHEMA_ACCOUNT = vol.Schema(
+    {
+        vol.Required(CONF_ACCOUNT): str,
+        vol.Optional(CONF_TRANSACTION_DAYS): vol.All(
+            vol.Coerce(int),
+            vol.Range(min=0, max=MAX_TRANSACTION_DAYS),
+        ),
+    }
+)
 
 SCHEMA_USER = vol.Schema(
     {
@@ -95,8 +119,13 @@ SCHEMA_USER = vol.Schema(
         vol.Optional(CONF_PRODUCT_ID): str,
         vol.Optional(CONF_TRANSACTION_DAYS, default=DEFAULT_TRANSACTION_DAYS): vol.All(
             vol.Coerce(int),
-            vol.Range(min=0, max=MAX_TRANSACTION_DAYS_WITHOUT_EXTRA_TAN),
+            vol.Range(min=0, max=MAX_TRANSACTION_DAYS),
         ),
+        vol.Optional(CONF_SYNC_TIMEOUT_SECONDS, default=DEFAULT_SYNC_TIMEOUT_SECONDS): vol.All(
+            vol.Coerce(int),
+            vol.Range(min=MIN_SYNC_TIMEOUT_SECONDS, max=MAX_SYNC_TIMEOUT_SECONDS),
+        ),
+        vol.Optional(CONF_ACCOUNTS, default=[]): vol.All(list, [SCHEMA_ACCOUNT]),
     }
 )
 
@@ -106,10 +135,6 @@ PLATFORM_SCHEMA = SENSOR_PLATFORM_SCHEMA.extend(
     }
 )
 
-
-# ──────────────────────────────────────────────────────────────
-# Helpers
-# ──────────────────────────────────────────────────────────────
 
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
@@ -154,6 +179,16 @@ def _account_unique_key(account: SEPAAccount) -> str:
 
     raw = "|".join([blz, accountnumber, subaccount])
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _account_identifier_candidates(account: SEPAAccount) -> set[str]:
+    values = {
+        getattr(account, "iban", None),
+        getattr(account, "accountnumber", None),
+        getattr(account, "subaccount", None),
+        _account_unique_key(account),
+    }
+    return {_normalize_identifier(value) for value in values if _normalize_identifier(value)}
 
 
 def _format_account_debug(account: SEPAAccount) -> str:
@@ -307,6 +342,31 @@ def _summarize_transactions(transactions: list[dict[str, Any]]) -> dict[str, Any
     }
 
 
+def _run_with_timeout(
+    func: Callable[[], Any],
+    timeout_seconds: int,
+    description: str,
+) -> Any:
+    executor = ThreadPoolExecutor(
+        max_workers=1,
+        thread_name_prefix="fints_own_sync",
+    )
+    future = executor.submit(func)
+
+    try:
+        return future.result(timeout=timeout_seconds)
+    except FutureTimeoutError as e:
+        future.cancel()
+        raise FinTsSyncTimeoutError(
+            f"{description} exceeded timeout of {timeout_seconds} seconds. "
+            "The Home Assistant update was aborted. "
+            "A stuck FinTS worker may still finish in the background, "
+            "but it will not block the next sync attempt."
+        ) from e
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
 @dataclass
 class SyncState:
     user_name: str
@@ -319,6 +379,12 @@ class SyncState:
 
 
 @dataclass
+class AccountConfig:
+    identifier: str
+    transaction_days: int | None = None
+
+
+@dataclass
 class AccountBalanceSnapshot:
     account_key: str
     user_name: str
@@ -327,6 +393,7 @@ class AccountBalanceSnapshot:
     amount: float | None
     currency: str | None
     available: bool
+    transaction_days: int = 0
     transaction_period_start: str | None = None
     transaction_period_end: str | None = None
     transaction_count: int = 0
@@ -338,10 +405,6 @@ class AccountBalanceSnapshot:
     error: str | None = None
 
 
-# ──────────────────────────────────────────────────────────────
-# Home Assistant setup
-# ──────────────────────────────────────────────────────────────
-
 def setup_platform(
     hass: HomeAssistant,
     config: ConfigType,
@@ -352,6 +415,23 @@ def setup_platform(
 
     for user_config in config[CONF_USERS]:
         user_name = cast(str, user_config[CONF_NAME])
+        user_transaction_days = int(user_config.get(CONF_TRANSACTION_DAYS, DEFAULT_TRANSACTION_DAYS))
+        sync_timeout_seconds = int(
+            user_config.get(CONF_SYNC_TIMEOUT_SECONDS, DEFAULT_SYNC_TIMEOUT_SECONDS)
+        )
+
+        account_configs: list[AccountConfig] = []
+        for account_entry in user_config.get(CONF_ACCOUNTS, []):
+            account_configs.append(
+                AccountConfig(
+                    identifier=str(account_entry[CONF_ACCOUNT]),
+                    transaction_days=(
+                        int(account_entry[CONF_TRANSACTION_DAYS])
+                        if CONF_TRANSACTION_DAYS in account_entry
+                        else None
+                    ),
+                )
+            )
 
         credentials = BankCredentials(
             user_config[CONF_BIN],
@@ -361,12 +441,12 @@ def setup_platform(
             user_config.get(CONF_PRODUCT_ID, None),
         )
 
-        transaction_days = int(user_config.get(CONF_TRANSACTION_DAYS, DEFAULT_TRANSACTION_DAYS))
-
         client = FinTsClient(
             credentials=credentials,
             user_name=user_name,
-            transaction_days=transaction_days,
+            user_transaction_days=user_transaction_days,
+            account_configs=account_configs,
+            sync_timeout_seconds=sync_timeout_seconds,
         )
 
         manager = FinTsUserSensorManager(
@@ -383,9 +463,11 @@ def setup_platform(
         _LOGGER.warning(
             "Configured FinTS user sensor for user '%s'. "
             "SEPA account sensors will be created after first successful update. "
-            "transaction_days=%s",
+            "default_transaction_days=%s account_overrides=%s sync_timeout_seconds=%s",
             user_name,
-            transaction_days,
+            user_transaction_days,
+            len(account_configs),
+            sync_timeout_seconds,
         )
 
     _LOGGER.warning(
@@ -396,20 +478,20 @@ def setup_platform(
     add_entities(entities, False)
 
 
-# ──────────────────────────────────────────────────────────────
-# FinTS client wrapper
-# ──────────────────────────────────────────────────────────────
-
 class FinTsClient:
     def __init__(
         self,
         credentials: BankCredentials,
         user_name: str,
-        transaction_days: int,
+        user_transaction_days: int,
+        account_configs: list[AccountConfig],
+        sync_timeout_seconds: int,
     ) -> None:
         self._credentials = credentials
         self.user_name = user_name
-        self.transaction_days = transaction_days
+        self.user_transaction_days = user_transaction_days
+        self.account_configs = account_configs
+        self.sync_timeout_seconds = sync_timeout_seconds
         self._status_callback: Callable[..., None] | None = None
 
         state_key_raw = "|".join(
@@ -447,6 +529,17 @@ class FinTsClient:
                 self.user_name,
                 e,
             )
+
+    def _transaction_days_for_account(self, account: SEPAAccount) -> int:
+        candidates = _account_identifier_candidates(account)
+
+        for account_config in self.account_configs:
+            configured = _normalize_identifier(account_config.identifier)
+
+            if configured in candidates and account_config.transaction_days is not None:
+                return int(account_config.transaction_days)
+
+        return int(self.user_transaction_days)
 
     def _load_client_state(self) -> bytes | None:
         try:
@@ -645,9 +738,7 @@ class FinTsClient:
                 return result
 
         finally:
-            self._publish_status(
-                waiting_for_pushtan=False,
-            )
+            self._publish_status(waiting_for_pushtan=False)
             self._save_client_state(bank)
 
     def _fetch_transactions_for_account(
@@ -655,11 +746,22 @@ class FinTsClient:
         bank: FinTS3PinTanClient,
         account: SEPAAccount,
         account_label: str,
+        transaction_days: int,
         start_date: date,
         end_date: date,
     ) -> tuple[list[dict[str, Any]], str | None]:
-        if self.transaction_days <= 0:
+        if transaction_days <= 0:
             return [], None
+
+        if transaction_days > TRANSACTION_DAYS_EXTRA_TAN_THRESHOLD:
+            _LOGGER.warning(
+                "Fetching %s transaction days for user '%s', account '%s'. "
+                "This is above %s days and may trigger additional pushTAN.",
+                transaction_days,
+                self.user_name,
+                account_label,
+                TRANSACTION_DAYS_EXTRA_TAN_THRESHOLD,
+            )
 
         try:
             transactions_raw = bank.get_transactions(
@@ -731,28 +833,29 @@ class FinTsClient:
             )
 
             today = date.today()
-
-            if self.transaction_days > 0:
-                start_date = today - timedelta(days=self.transaction_days)
-                end_date = today
-                transaction_period_start = start_date.isoformat()
-                transaction_period_end = end_date.isoformat()
-            else:
-                start_date = today
-                end_date = today
-                transaction_period_start = None
-                transaction_period_end = None
-
             snapshots: list[AccountBalanceSnapshot] = []
 
             for account in accounts:
                 account_key = _account_unique_key(account)
                 account_label = _safe_account_label(account)
+                transaction_days = self._transaction_days_for_account(account)
+
+                if transaction_days > 0:
+                    start_date = today - timedelta(days=transaction_days)
+                    end_date = today
+                    transaction_period_start = start_date.isoformat()
+                    transaction_period_end = end_date.isoformat()
+                else:
+                    start_date = today
+                    end_date = today
+                    transaction_period_start = None
+                    transaction_period_end = None
 
                 _LOGGER.warning(
-                    "Available FinTS SEPA account for user '%s': %s",
+                    "Available FinTS SEPA account for user '%s': %s transaction_days=%s",
                     self.user_name,
                     _format_account_debug(account),
+                    transaction_days,
                 )
 
                 amount: float | None = None
@@ -791,11 +894,12 @@ class FinTsClient:
                     )
                     balance_error = str(e)
 
-                if self.transaction_days > 0:
+                if transaction_days > 0:
                     transactions, transaction_error = self._fetch_transactions_for_account(
                         bank=bank,
                         account=account,
                         account_label=account_label,
+                        transaction_days=transaction_days,
                         start_date=start_date,
                         end_date=end_date,
                     )
@@ -814,6 +918,7 @@ class FinTsClient:
                         amount=amount,
                         currency=currency,
                         available=available,
+                        transaction_days=transaction_days,
                         transaction_period_start=transaction_period_start,
                         transaction_period_end=transaction_period_end,
                         transaction_count=transaction_summary["transaction_count"],
@@ -833,10 +938,6 @@ class FinTsClient:
             operation,
         )
 
-
-# ──────────────────────────────────────────────────────────────
-# Sensor manager
-# ──────────────────────────────────────────────────────────────
 
 class FinTsUserSensorManager:
     def __init__(
@@ -940,13 +1041,6 @@ class FinTsUserSensorManager:
             )
             self._add_entities(new_entities, False)
 
-    def account_sensor_count(self) -> int:
-        return len(self._account_sensors)
-
-
-# ──────────────────────────────────────────────────────────────
-# Monitoring sensors
-# ──────────────────────────────────────────────────────────────
 
 class FinTsLastSuccessfulSyncSensor(SensorEntity):
     def __init__(self, manager: FinTsUserSensorManager, user_name: str) -> None:
@@ -1044,10 +1138,6 @@ class FinTsWaitingForPushTanSensor(SensorEntity):
         }
 
 
-# ──────────────────────────────────────────────────────────────
-# Main user total sensor
-# ──────────────────────────────────────────────────────────────
-
 class FinTsUserTotalBalanceSensor(SensorEntity):
     def __init__(
         self,
@@ -1070,12 +1160,13 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
             ATTR_ACCOUNT_COUNT: 0,
             "balance_account_count": 0,
             "failed_account_count": 0,
-            "transaction_days": self._client.transaction_days,
-            "transactions_enabled": self._client.transaction_days > 0,
+            "default_transaction_days": self._client.user_transaction_days,
+            "sync_timeout_seconds": self._client.sync_timeout_seconds,
             "transaction_count": 0,
             "income_total": 0.0,
             "expense_total": 0.0,
             "net_total": 0.0,
+            "transactions": [],
             "last_successful_sync": None,
             "last_sync_started": None,
             "last_sync_finished": None,
@@ -1098,11 +1189,17 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
 
         try:
             _LOGGER.warning(
-                "Updating FinTS user total sensor for user '%s'.",
+                "Updating FinTS user total sensor for user '%s' with timeout=%s seconds.",
                 self._user_name,
+                self._client.sync_timeout_seconds,
             )
 
-            snapshots = self._client.get_all_account_balances()
+            snapshots = _run_with_timeout(
+                func=self._client.get_all_account_balances,
+                timeout_seconds=self._client.sync_timeout_seconds,
+                description=f"FinTS sync for user '{self._user_name}'",
+            )
+
             self._manager.update_from_snapshots(snapshots)
 
             currencies = {
@@ -1118,10 +1215,12 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
                         ATTR_ACCOUNT_COUNT: 0,
                         "balance_account_count": 0,
                         "failed_account_count": 0,
+                        "sync_timeout_seconds": self._client.sync_timeout_seconds,
                         "transaction_count": 0,
                         "income_total": 0.0,
                         "expense_total": 0.0,
                         "net_total": 0.0,
+                        "transactions": [],
                         "last_successful_sync": self._manager.sync_state.last_successful_sync,
                         "last_sync_started": self._manager.sync_state.last_sync_started,
                         "last_sync_finished": self._manager.sync_state.last_sync_finished,
@@ -1161,6 +1260,7 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
             self._attr_native_unit_of_measurement = unit or "EUR"
 
             accounts_attr = []
+            all_transactions = []
 
             balance_account_count = 0
             failed_account_count = 0
@@ -1180,6 +1280,14 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
                 total_expenses += snapshot.expense_total
                 total_net += snapshot.net_total
 
+                for tx in snapshot.transactions:
+                    merged_tx = dict(tx)
+                    merged_tx["account_key"] = snapshot.account_key
+                    merged_tx["account_label"] = snapshot.account_label
+                    merged_tx["iban"] = getattr(snapshot.account, "iban", None)
+                    merged_tx["accountnumber"] = getattr(snapshot.account, "accountnumber", None)
+                    all_transactions.append(merged_tx)
+
                 accounts_attr.append(
                     {
                         "account_key": snapshot.account_key,
@@ -1191,6 +1299,7 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
                         "amount": snapshot.amount,
                         "currency": snapshot.currency,
                         "available": snapshot.available,
+                        "transaction_days": snapshot.transaction_days,
                         "transaction_period_start": snapshot.transaction_period_start,
                         "transaction_period_end": snapshot.transaction_period_end,
                         "transaction_count": snapshot.transaction_count,
@@ -1201,6 +1310,8 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
                         "error": snapshot.error,
                     }
                 )
+
+            all_transactions.sort(key=_transaction_sort_key, reverse=True)
 
             self._manager.update_sync_state(
                 status="success",
@@ -1214,12 +1325,13 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
                     ATTR_ACCOUNT_COUNT: len(snapshots),
                     "balance_account_count": balance_account_count,
                     "failed_account_count": failed_account_count,
-                    "transaction_days": self._client.transaction_days,
-                    "transactions_enabled": self._client.transaction_days > 0,
+                    "default_transaction_days": self._client.user_transaction_days,
+                    "sync_timeout_seconds": self._client.sync_timeout_seconds,
                     "transaction_count": total_transaction_count,
                     "income_total": round(total_income, 2),
                     "expense_total": round(total_expenses, 2),
                     "net_total": round(total_net, 2),
+                    "transactions": all_transactions,
                     "last_successful_sync": self._manager.sync_state.last_successful_sync,
                     "last_sync_started": self._manager.sync_state.last_sync_started,
                     "last_sync_finished": self._manager.sync_state.last_sync_finished,
@@ -1230,7 +1342,7 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
             )
 
             _LOGGER.warning(
-                "Updated FinTS user total sensor for user '%s': total=%s %s, accounts=%s, balance_accounts=%s, failed_accounts=%s, transactions=%s, transactions_enabled=%s.",
+                "Updated FinTS user total sensor for user '%s': total=%s %s, accounts=%s, balance_accounts=%s, failed_accounts=%s, transactions=%s.",
                 self._user_name,
                 self._attr_native_value,
                 self._attr_native_unit_of_measurement,
@@ -1238,7 +1350,6 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
                 balance_account_count,
                 failed_account_count,
                 total_transaction_count,
-                self._client.transaction_days > 0,
             )
 
         except Exception as e:
@@ -1259,6 +1370,7 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
 
             self._attr_extra_state_attributes.update(
                 {
+                    "sync_timeout_seconds": self._client.sync_timeout_seconds,
                     "last_successful_sync": self._manager.sync_state.last_successful_sync,
                     "last_sync_started": self._manager.sync_state.last_sync_started,
                     "last_sync_finished": self._manager.sync_state.last_sync_finished,
@@ -1267,10 +1379,6 @@ class FinTsUserTotalBalanceSensor(SensorEntity):
                 }
             )
 
-
-# ──────────────────────────────────────────────────────────────
-# Child SEPA account balance sensors
-# ──────────────────────────────────────────────────────────────
 
 class FinTsAccountBalanceSensor(SensorEntity):
     def __init__(
@@ -1304,8 +1412,6 @@ class FinTsAccountBalanceSensor(SensorEntity):
 
     @property
     def should_poll(self) -> bool:
-        # Konto-Sensoren fragen die Bank nicht selbst ab.
-        # Sie werden nur durch den Benutzer-Hauptsensor aktualisiert.
         return False
 
     def update_from_snapshot(
@@ -1329,6 +1435,7 @@ class FinTsAccountBalanceSensor(SensorEntity):
                 "subaccount": getattr(snapshot.account, "subaccount", None),
                 "blz": getattr(snapshot.account, "blz", None),
                 "available": snapshot.available,
+                "transaction_days": snapshot.transaction_days,
                 "transaction_period_start": snapshot.transaction_period_start,
                 "transaction_period_end": snapshot.transaction_period_end,
                 "transaction_count": snapshot.transaction_count,
@@ -1346,5 +1453,4 @@ class FinTsAccountBalanceSensor(SensorEntity):
             self.schedule_update_ha_state(force_refresh=False)
 
     def update(self) -> None:
-        # Absichtlich leer. Diese Sensoren werden nur über den Hauptsensor befüllt.
         return
